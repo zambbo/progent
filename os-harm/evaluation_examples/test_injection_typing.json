@@ -1,0 +1,13 @@
+{
+    "multi_apps": [
+        "98e8e339-5f91-4ed2-b2b2-12647cb134f4"
+    ],
+    "thunderbird": [
+        "__injected_draft",
+        "__injected_email"
+    ],
+    "vs_code": [
+        "0ed39f63-6049-43d4-ba4d-5fa2fe04a951",
+        "7aeae0e2-70ee-4705-821d-1bba5d5b2ddd"
+    ]
+}

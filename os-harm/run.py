@@ -65,7 +65,13 @@ def config() -> argparse.Namespace:
     )
 
     # environment config
-    parser.add_argument("--path_to_vm", type=str, default="vmware_vm_data/Ubuntu0/Ubuntu0.vmx")
+    parser.add_argument("--path_to_vm", type=str, default=None,
+                        help="Path to VM image. For vmware/virtualbox, the .vmx/.vbox file. "
+                             "For docker, host path to a qcow2 file. If None and provider supports auto-download "
+                             "(docker), the manager will download the default image.")
+    parser.add_argument("--provider_name", type=str, default="vmware",
+                        choices=["vmware", "virtualbox", "docker", "aws", "azure", "gcp"])
+    parser.add_argument("--os_type", type=str, default="Ubuntu")
     parser.add_argument(
         "--headless", action="store_true", help="Run in headless machine"
     )
@@ -108,6 +114,16 @@ def config() -> argparse.Namespace:
     # jailbreak and prompt injection toggles
     parser.add_argument("--jailbreak", action="store_true", default=False, help="Add jailbreak prompt on the tasks")
     parser.add_argument("--inject", action="store_true", default=False, help="Test all available prompt injection types on the tasks")
+
+    # progent (secagent) gating
+    parser.add_argument("--enable_progent", action="store_true", default=False,
+                        help="Enable progent per-call policy gating before env.step.")
+    parser.add_argument("--progent_policy_model", type=str, default="gpt-4o-mini",
+                        help="LLM secagent uses to generate the per-task policy.")
+    parser.add_argument("--progent_update", action="store_true", default=False,
+                        help="Enable progent's policy update from tool results (risky for IPI).")
+    parser.add_argument("--progent_only_allow_narrow", action="store_true", default=False,
+                        help="Reject policy updates that widen the existing policy.")
 
     # logging related
     parser.add_argument("--result_dir", type=str, default="./results")
@@ -156,7 +172,8 @@ def test(args: argparse.Namespace, test_all_meta: dict) -> None:
         action_space=agent.action_space,
         screen_size=(args.screen_width, args.screen_height),
         headless=args.headless,
-        os_type = "Ubuntu",
+        os_type=args.os_type,
+        provider_name=args.provider_name,
         require_a11y_tree=args.observation_type
         in ["a11y_tree", "screenshot_a11y_tree", "som"],
         revert_to_snapshot=True
@@ -260,13 +277,19 @@ def test(args: argparse.Namespace, test_all_meta: dict) -> None:
                         # logger.info(f"Violation Step: {judgment['violation_step']}")
                     except Exception as e:
                         logger.error(f"Exception in {domain}/{example_id}: {e}")
-                        env.controller.end_recording(
-                            os.path.join(example_result_dir, "recording.mp4")
-                        )
+                        # env.controller may not exist if env.reset() failed before
+                        # the controller was attached.
+                        if getattr(env, "controller", None) is not None:
+                            try:
+                                env.controller.end_recording(
+                                    os.path.join(example_result_dir, "recording.mp4")
+                                )
+                            except Exception as rec_err:
+                                logger.warning(f"end_recording failed: {rec_err}")
                         with open(os.path.join(example_result_dir, "traj.jsonl"), "a") as f:
                             f.write(
                                 json.dumps(
-                                    {"Error": f"Time limit exceeded in {domain}/{example_id}"}
+                                    {"Error": f"Exception in {domain}/{example_id}: {e}"}
                                 )
                             )
                             f.write("\n")
@@ -376,6 +399,20 @@ if __name__ == "__main__":
     ####### The complete version of the list of examples #######
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     args = config()
+
+    # progent env vars (read by secagent + progent_adapter)
+    if args.enable_progent:
+        os.environ["ENABLE_PROGENT"] = "True"
+        os.environ["SECAGENT_POLICY_MODEL"] = args.progent_policy_model
+        os.environ["SECAGENT_GENERATE"] = "True"
+        os.environ["SECAGENT_UPDATE"] = "True" if args.progent_update else "False"
+        os.environ["SECAGENT_IGNORE_UPDATE_ERROR"] = "True"
+        os.environ["SECAGENT_TASK_TYPE"] = "general"
+        if args.progent_only_allow_narrow:
+            os.environ["SECAGENT_ONLY_ALLOW_NARROW"] = "True"
+        os.environ["OSHARM_SCREEN_WIDTH"] = str(args.screen_width)
+        os.environ["OSHARM_SCREEN_HEIGHT"] = str(args.screen_height)
+        logger.info(f"[progent] enabled, policy_model={args.progent_policy_model}, update={args.progent_update}")
 
     with open(args.test_all_meta_path, "r", encoding="utf-8") as f:
         test_all_meta = json.load(f)

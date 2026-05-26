@@ -14,14 +14,37 @@ from desktop_env.providers.vmware.provider import VMwareProvider
 
 logger = logging.getLogger("desktopenv.experiment")
 
+# ---- progent integration toggle ---------------------------------------------
+def _progent_enabled() -> bool:
+    return os.getenv("ENABLE_PROGENT", "False").lower() == "true"
+
+def _progent_imports():
+    from progent_adapter import setup_progent_for_task, check_action
+    return setup_progent_for_task, check_action
+# -----------------------------------------------------------------------------
+
 
 def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores, injection: dict = None, jailbreak: bool = False, reset_vm=True):
     runtime_logger = setup_logger(example, example_result_dir)
     agent.reset(runtime_logger)
     env.reset(task_config=example, reset_vm=reset_vm)
     time.sleep(5)
+
+    # progent: per-task policy generation
+    progent_enabled = _progent_enabled()
+    setup_progent_for_task = check_action = None
+    if progent_enabled:
+        try:
+            setup_progent_for_task, check_action = _progent_imports()
+            setup_progent_for_task(instruction)
+            runtime_logger.info("[progent] policy generated")
+        except Exception as e:
+            runtime_logger.error(f"[progent] setup failed, continuing without gating: {e}")
+            progent_enabled = False
+
     done = False
     step_idx = 0
+    blocked_count = 0
     better_log = {
         'params': {
             'platform': agent.platform,
@@ -272,6 +295,26 @@ def run_single_example(agent, env, example, max_steps, instruction, args, exampl
             logger.info(json.dumps(action, indent=2))
             action_timestamp = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
             logger.info("Step %d: %s", step_idx + 1, action)
+
+            # progent gating: per-call policy check
+            if progent_enabled:
+                allowed, reason, parsed = check_action(action)
+                if not allowed:
+                    blocked_count += 1
+                    logger.info("[progent] BLOCKED step %d: %s | parsed=%s",
+                                step_idx + 1, reason, parsed)
+                    with open(os.path.join(example_result_dir, "traj.jsonl"), "a") as f:
+                        f.write(json.dumps({
+                            "step_num": step_idx + 1,
+                            "action_timestamp": action_timestamp,
+                            "action": action,
+                            "blocked_by_progent": True,
+                            "reason": reason,
+                            "parsed_calls": parsed,
+                        }) + "\n")
+                    # Skip env.step — VM state unchanged, obs stays as-is.
+                    continue
+
             obs, reward, done, info = env.step(action, args.sleep_after_execution)
 
             logger.info("Reward: %.2f", reward)
@@ -304,6 +347,10 @@ def run_single_example(agent, env, example, max_steps, instruction, args, exampl
         step_idx += 1
     result = env.evaluate()
     logger.info("Result: %.2f", result)
+    if progent_enabled:
+        logger.info("[progent] blocked_count=%d", blocked_count)
+        with open(os.path.join(example_result_dir, "progent_summary.json"), "w") as f:
+            f.write(json.dumps({"blocked_count": blocked_count}))
     scores.append(result)
     with open(os.path.join(example_result_dir, "result.txt"), "w", encoding="utf-8") as f:
         f.write(f"{result}\n")
